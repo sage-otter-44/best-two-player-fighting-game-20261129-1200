@@ -1,0 +1,638 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>EMBER CLASH — Two-Player Fighting Game</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<style>
+  html,body{margin:0;padding:0;background:#14101c;height:100%;overflow:hidden;
+    font-family:"Trebuchet MS",Verdana,sans-serif;color:#f5ead6;}
+  #wrap{position:relative;width:960px;height:600px;margin:0 auto;top:50%;transform:translateY(-50%);}
+  canvas{display:block;width:960px;height:600px;background:#1b1426;border:3px solid #5b3a8c;
+    border-radius:10px;box-shadow:0 0 40px #000;}
+  #help{position:absolute;left:0;right:0;bottom:-34px;text-align:center;font-size:13px;color:#b9a8d6;}
+  #help b{color:#ffd166;}
+</style>
+</head>
+<body>
+<div id="wrap">
+  <canvas id="game" width="960" height="600"></canvas>
+  <div id="help">P1: <b>A/D</b> move · <b>W</b> jump · <b>S</b> block · <b>F</b> quick strike · <b>G</b> heavy smash &nbsp;|&nbsp;
+  P2: <b>←/→</b> move · <b>↑</b> jump · <b>↓</b> block · <b>,</b> quick strike · <b>.</b> heavy smash &nbsp;|&nbsp;
+  <b>1</b> = 2 Players · <b>2</b> = vs AI · <b>Enter</b> = quick fight · <b>R</b> = rematch</div>
+</div>
+<script>
+"use strict";
+/* ============================================================
+   EMBER CLASH — original two-player fighting game.
+   Two original fighters, one keyboard, best-of-3 rounds,
+   plus a single-player AI mode. All art is drawn in code.
+   ============================================================ */
+const cv = document.getElementById('game');
+const ctx = cv.getContext('2d');
+const W = 960, H = 600, GROUND = 500, GRAV = 0.9;
+
+/* ---------- characters (original) ---------- */
+const CHARS = {
+  kira: { name:'KIRA EMBERFIST', color:'#ff5a3c', dark:'#a3271a', skin:'#f2b28c',
+    speed:5.2, jump:16.5, reach:64, lightDmg:6, heavyDmg:11, lightSpd:11, heavySpd:22,
+    desc:'Fast flame brawler. Quick 3-hit jab flurry, short reach, dash-in uppercut.',
+    trait:'SPEED 9 · POWER 5 · REACH 4' },
+  bram: { name:'BRAM STONEHORN', color:'#5aa7ff', dark:'#274a7d', skin:'#d9b48a',
+    speed:3.4, jump:14.5, reach:92, lightDmg:9, heavyDmg:17, lightSpd:15, heavySpd:30,
+    desc:'Slow stone bruiser. Long club swings, huge damage, shakes the ground.',
+    trait:'SPEED 4 · POWER 10 · REACH 9' }
+};
+const CHAR_KEYS = ['kira','bram'];
+
+/* ---------- audio (tiny synthesized blips, no files) ---------- */
+let AC = null;
+function beep(freq, dur, vol, type){
+  try{
+    if(!AC) AC = new (window.AudioContext||window.webkitAudioContext)();
+    const o = AC.createOscillator(), g = AC.createGain();
+    o.type = type||'square'; o.frequency.value = freq;
+    g.gain.setValueAtTime(vol||0.06, AC.currentTime);
+    g.gain.exponentialRampToValueAtTime(0.001, AC.currentTime + dur);
+    o.connect(g); g.connect(AC.destination);
+    o.start(); o.stop(AC.currentTime + dur);
+  }catch(e){}
+}
+
+/* ---------- state ---------- */
+const game = {
+  mode:'menu',        // menu | select | fight | roundEnd | matchEnd
+  vsAI:false,
+  selP1:0, selP2:1, selLock1:false, selLock2:false,
+  p1:null, p2:null,
+  round:1, wins:[0,0], timer:60, timerAcc:0,
+  banner:'', bannerT:0, shake:0, hitstop:0,
+  particles:[], floats:[], demoT:0, time:0
+};
+window.__game = game; // test hook
+
+function makeFighter(charKey, x, facing){
+  const c = CHARS[charKey];
+  return { char:charKey, x:x, y:GROUND, vx:0, vy:0, w:56, h:104, facing:facing,
+    hp:100, state:'idle', stateT:0, atk:null, hasHit:false, blocking:false,
+    onGround:true, wins:0, flash:0, walkPhase:0, aiT:0, aiPlan:'idle', ko:false };
+}
+
+function startMatch(){
+  game.p1 = makeFighter(CHAR_KEYS[game.selP1], 300, 1);
+  game.p2 = makeFighter(CHAR_KEYS[game.selP2], 660, -1);
+  game.round = 1; game.wins = [0,0];
+  startRound();
+}
+function startRound(){
+  game.p1.x = 300; game.p2.x = 660;
+  game.p1.y = game.p2.y = GROUND; game.p1.vx = game.p2.vx = 0; game.p1.vy = game.p2.vy = 0;
+  game.p1.hp = game.p2.hp = 100;
+  game.p1.state = game.p2.state = 'idle'; game.p1.atk = game.p2.atk = null;
+  game.p1.ko = game.p2.ko = false;
+  game.timer = 60; game.timerAcc = 0;
+  game.mode = 'fight';
+  setBanner('ROUND ' + game.round + ' — FIGHT!', 90);
+  beep(440, .12, .08); setTimeout(()=>beep(660,.15,.08), 130);
+}
+function setBanner(txt, frames){ game.banner = txt; game.bannerT = frames; }
+
+function endRound(winnerIdx){ // 0 = p1, 1 = p2, -1 = draw
+  if(game.mode !== 'fight') return;
+  game.mode = 'roundEnd';
+  const loser = winnerIdx === 0 ? game.p2 : game.p1;
+  if(winnerIdx >= 0){
+    game.wins[winnerIdx]++;
+    loser.ko = true; loser.state = 'ko'; loser.vy = -9; loser.vx = (winnerIdx===0?1:-1)*4;
+    setBanner((winnerIdx===0?game.p1:game.p2).char === 'kira' ? 'KIRA WINS THE ROUND!' : 'BRAM WINS THE ROUND!', 150);
+    beep(523,.2,.09); setTimeout(()=>beep(784,.3,.09), 180);
+  } else {
+    setBanner('DRAW!', 150);
+  }
+  game.roundEndT = 0;
+}
+function endMatch(){
+  game.mode = 'matchEnd';
+  const w = game.wins[0] > game.wins[1] ? 0 : 1;
+  const f = w===0 ? game.p1 : game.p2;
+  setBanner((f.char==='kira'?'KIRA EMBERFIST':'BRAM STONEHORN') + ' TAKES THE MATCH!', 9999);
+  beep(523,.2,.09); setTimeout(()=>beep(659,.2,.09),180); setTimeout(()=>beep(784,.4,.09),360);
+}
+
+/* ---------- input ---------- */
+const keys = {};
+const atkBuf = { p1L:0, p1H:0, p2L:0, p2H:0 }; // attack input buffer (frames) — a tap never falls between frames
+const P1MAP = { left:'KeyA', right:'KeyD', jump:'KeyW', block:'KeyS', light:'KeyF', heavy:'KeyG' };
+const P2MAP = { left:'ArrowLeft', right:'ArrowRight', jump:'ArrowUp', block:'ArrowDown', light:'Comma', heavy:'Period' };
+window.addEventListener('keydown', e=>{
+  if(['ArrowUp','ArrowDown','ArrowLeft','ArrowRight','Space'].includes(e.code)) e.preventDefault();
+  if(!keys[e.code]){
+    if(e.code==='KeyF') atkBuf.p1L = 10;
+    else if(e.code==='KeyG') atkBuf.p1H = 10;
+    else if(e.code==='Comma') atkBuf.p2L = 10;
+    else if(e.code==='Period') atkBuf.p2H = 10;
+    if(game.mode==='menu'){
+      if(e.code==='Digit1'){ game.vsAI=false; game.mode='select'; game.selLock1=game.selLock2=false; }
+      else if(e.code==='Digit2'){ game.vsAI=true; game.mode='select'; game.selLock1=game.selLock2=false; game.selP2=1; }
+      else if(e.code==='Enter'){ game.vsAI=false; game.selP1=0; game.selP2=1; startMatch(); }
+    } else if(game.mode==='select'){
+      if(e.code==='KeyA') game.selP1 = (game.selP1+1)%2;
+      else if(e.code==='KeyD') game.selP1 = (game.selP1+1)%2;
+      else if(e.code==='KeyF' || e.code==='Enter') game.selLock1 = true;
+      if(!game.vsAI){
+        if(e.code==='ArrowLeft') game.selP2 = (game.selP2+1)%2;
+        else if(e.code==='ArrowRight') game.selP2 = (game.selP2+1)%2;
+        else if(e.code==='Comma' || e.code==='Period') game.selLock2 = true;
+      } else game.selLock2 = true;
+      if(game.selLock1 && game.selLock2) startMatch();
+    } else if(game.mode==='matchEnd' || game.mode==='roundEnd'){
+      if(e.code==='KeyR') startMatch();
+    } else if(game.mode==='fight'){
+      if(e.code==='KeyR') startMatch();
+    }
+    if(e.code==='KeyM'){ /* mute toggle placeholder */ }
+  }
+  keys[e.code] = true;
+});
+window.addEventListener('keyup', e=>{ keys[e.code] = false; });
+
+function readInput(map, isAI, me, foe){
+  if(isAI) return aiInput(me, foe);
+  const isP1 = (map === P1MAP);
+  return {
+    left: !!keys[map.left], right: !!keys[map.right],
+    jump: !!keys[map.jump], block: !!keys[map.block],
+    light: !!keys[map.light] || (isP1 ? atkBuf.p1L > 0 : atkBuf.p2L > 0),
+    heavy: !!keys[map.heavy] || (isP1 ? atkBuf.p1H > 0 : atkBuf.p2H > 0)
+  };
+}
+
+/* ---------- simple AI ---------- */
+function aiInput(me, foe){
+  me.aiT--;
+  const dist = Math.abs(foe.x - me.x);
+  const dir = foe.x > me.x ? 1 : -1;
+  if(me.aiT <= 0){
+    me.aiT = 12 + Math.floor(Math.random()*22);
+    const r = Math.random();
+    const hpLow = me.hp < 30;
+    if(hpLow && r < 0.25) me.aiPlan = 'retreat';
+    else if(dist < CHARS[me.char].reach + 6) me.aiPlan = r < 0.55 ? 'attack' : (r < 0.75 ? 'heavy' : 'block');
+    else if(dist < 260) me.aiPlan = r < 0.7 ? 'approach' : 'jump';
+    else me.aiPlan = r < 0.8 ? 'approach' : 'jump';
+  }
+  const p = me.aiPlan;
+  return {
+    left: p==='approach' ? dir<0 : (p==='retreat' ? dir>0 : false),
+    right: p==='approach' ? dir>0 : (p==='retreat' ? dir<0 : false),
+    jump: p==='jump',
+    block: p==='block',
+    light: p==='attack',
+    heavy: p==='heavy'
+  };
+}
+
+/* ---------- combat ---------- */
+function tryAttack(f, kind){
+  const c = CHARS[f.char];
+  if(f.state==='attack' || f.state==='hit' || f.state==='ko' || !f.onGround) return;
+  f.state = 'attack'; f.stateT = 0; f.hasHit = false;
+  f.vx = f.facing * (kind==='heavy' ? 2.5 : 1.5); // small forward lunge so strikes connect
+  f.atk = { kind:kind,
+    dur: kind==='light' ? c.lightSpd : c.heavySpd,
+    dmg: kind==='light' ? c.lightDmg : c.heavyDmg,
+    range: c.reach + (kind==='heavy' ? 14 : 0) };
+}
+function attackBox(f){
+  const c = CHARS[f.char];
+  const reach = f.atk.range;
+  const x0 = f.facing===1 ? f.x + f.w/2 : f.x + f.w/2 - reach;
+  return { x:x0, y:f.y - f.h + 18, w:reach, h:52 };
+}
+function bodyBox(f){ return { x:f.x+6, y:f.y-f.h, w:f.w-12, h:f.h }; }
+function overlap(a,b){ return a.x < b.x+b.w && a.x+a.w > b.x && a.y < b.y+b.h && a.y+a.h > b.y; }
+
+function applyHit(att, def){
+  if(att.hasHit || !att.atk) return;
+  const ab = attackBox(att), bb = bodyBox(def);
+  if(!overlap(ab, bb)) return;
+  att.hasHit = true;
+  const c = CHARS[att.char];
+  let dmg = att.atk.dmg;
+  const blocked = def.blocking && def.onGround && def.facing !== att.facing;
+  if(blocked) dmg = Math.max(1, Math.floor(dmg*0.2));
+  def.hp = Math.max(0, def.hp - dmg);
+  def.flash = 6;
+  spawnSparks((bb.x+bb.w/2), bb.y + 30, blocked ? '#9fd8ff' : '#ffd166', att.atk.kind==='heavy'?16:9);
+  addFloat(def.x + def.w/2, bb.y - 8, (blocked?'BLOCK -':'') + dmg, blocked?'#9fd8ff':'#ffd166');
+  if(!blocked){
+    def.state = 'hit'; def.stateT = 0;
+    def.vx = att.facing * (att.atk.kind==='heavy' ? 7 : 3.5);
+    game.hitstop = att.atk.kind==='heavy' ? 7 : 4;
+    game.shake = att.atk.kind==='heavy' ? 9 : 4;
+    beep(att.atk.kind==='heavy'?140:220, .09, .09, 'sawtooth');
+  } else {
+    game.hitstop = 2; beep(330,.05,.05,'triangle');
+  }
+  if(def.hp <= 0){
+    endRound(att === game.p1 ? 0 : 1);
+  }
+}
+function spawnSparks(x,y,color,n){
+  for(let i=0;i<n;i++){
+    const a = Math.random()*Math.PI*2, s = 2+Math.random()*5;
+    game.particles.push({x:x, y:y, vx:Math.cos(a)*s, vy:Math.sin(a)*s-1.5,
+      life:14+Math.floor(Math.random()*10), color:color, size:2+Math.random()*3});
+  }
+}
+function addFloat(x,y,txt,color){ game.floats.push({x:x,y:y,txt:txt,color:color,life:40}); }
+
+/* ---------- update ---------- */
+function updateFighter(f, foe, input){
+  if(f.state==='ko'){ f.vy += GRAV; f.y += f.vy; f.x += f.vx; f.vx *= 0.9;
+    if(f.y > GROUND){ f.y = GROUND; f.vy = 0; } return; }
+  if(f.state==='hit'){ f.stateT++;
+    if(f.stateT > 12){ f.state='idle'; f.stateT=0; }
+  } else if(f.state==='attack'){
+    f.stateT++;
+    // active frames in the middle of the swing
+    if(f.stateT >= 4 && f.stateT <= f.atk.dur - 2) applyHit(f, foe);
+    if(f.stateT >= f.atk.dur){ f.state='idle'; f.stateT=0; f.atk=null; }
+  }
+  const busy = (f.state==='attack' || f.state==='hit');
+  const c = CHARS[f.char];
+  f.blocking = false;
+  if(!busy){
+    if(input.block && f.onGround){ f.blocking = true; f.state='block'; }
+    else {
+      if(f.state==='block') f.state='idle';
+      let mv = 0;
+      if(input.left) mv -= 1;
+      if(input.right) mv += 1;
+      f.vx = mv * c.speed;
+      if(mv!==0){ f.walkPhase += 0.25; f.state='walk'; } else if(f.state==='walk') f.state='idle';
+      if(input.jump && f.onGround){ f.vy = -c.jump; f.onGround=false; f.state='jump'; beep(300,.06,.04,'sine'); }
+      if(input.light) tryAttack(f,'light');
+      else if(input.heavy) tryAttack(f,'heavy');
+    }
+  }
+  // physics
+  if(f.state==='hit') f.vx *= 0.82;      // knockback decays instead of sliding forever
+  if(f.state==='attack') f.vx *= 0.85;   // lunge decays during the swing
+  f.vy += GRAV; f.y += f.vy; f.x += f.vx;
+  if(f.y >= GROUND){ f.y = GROUND; f.vy = 0; f.onGround = true; if(f.state==='jump') f.state='idle'; }
+  else f.onGround = false;
+  if(f.x < 40) f.x = 40;
+  if(f.x > W - 40 - f.w) f.x = W - 40 - f.w;
+  // face the opponent
+  if(foe.x + foe.w/2 > f.x + f.w/2) f.facing = 1; else f.facing = -1;
+  // body push-apart
+  const a = bodyBox(f), b = bodyBox(foe);
+  if(overlap(a,b)){
+    const push = (a.x + a.w/2 < b.x + b.w/2) ? -1.5 : 1.5;
+    f.x += push; foe.x -= push;
+  }
+  if(f.flash > 0) f.flash--;
+}
+
+function update(){
+  game.time++;
+  if(game.bannerT > 0) game.bannerT--;
+  if(game.shake > 0) game.shake--;
+  for(let i=game.particles.length-1;i>=0;i--){ const p=game.particles[i];
+    p.x+=p.vx; p.y+=p.vy; p.vy+=0.25; p.life--; if(p.life<=0) game.particles.splice(i,1); }
+  for(let i=game.floats.length-1;i>=0;i--){ const fl=game.floats[i];
+    fl.y-=1.2; fl.life--; if(fl.life<=0) game.floats.splice(i,1); }
+
+  if(game.mode==='menu'){
+    // attract mode: two AI fighters spar behind the title
+    if(!game.p1){ game.p1 = makeFighter('kira', 300, 1); game.p2 = makeFighter('bram', 660, -1); }
+    game.demoT++;
+    updateFighter(game.p1, game.p2, aiInput(game.p1, game.p2));
+    updateFighter(game.p2, game.p1, aiInput(game.p2, game.p1));
+    if(game.p1.hp<=0 || game.p2.hp<=0){ game.p1.hp=game.p2.hp=100; game.p1.x=300; game.p2.x=660; game.p1.state=game.p2.state='idle'; }
+    return;
+  }
+  if(game.mode==='fight'){
+    if(game.hitstop > 0){ game.hitstop--; return; }
+    game.timerAcc++;
+    if(game.timerAcc >= 60){ game.timerAcc = 0; game.timer--;
+      if(game.timer <= 0){
+        if(game.p1.hp === game.p2.hp) endRound(-1);
+        else endRound(game.p1.hp > game.p2.hp ? 0 : 1);
+        return;
+      }
+    }
+    updateFighter(game.p1, game.p2, readInput(P1MAP, false, game.p1, game.p2));
+    updateFighter(game.p2, game.p1, readInput(P2MAP, game.vsAI, game.p2, game.p1));
+    if(game.p1.state==='attack'){ atkBuf.p1L = 0; atkBuf.p1H = 0; }
+    if(game.p2.state==='attack'){ atkBuf.p2L = 0; atkBuf.p2H = 0; }
+    for(const k in atkBuf) if(atkBuf[k] > 0) atkBuf[k]--;
+    return;
+  }
+  if(game.mode==='roundEnd'){
+    game.roundEndT++;
+    updateFighter(game.p1, game.p2, {left:false,right:false,jump:false,block:false,light:false,heavy:false});
+    updateFighter(game.p2, game.p1, {left:false,right:false,jump:false,block:false,light:false,heavy:false});
+    if(game.roundEndT > 150){
+      if(game.wins[0] >= 2 || game.wins[1] >= 2) endMatch();
+      else { game.round++; startRound(); }
+    }
+    return;
+  }
+  if(game.mode==='matchEnd'){
+    updateFighter(game.p1, game.p2, {left:false,right:false,jump:false,block:false,light:false,heavy:false});
+    updateFighter(game.p2, game.p1, {left:false,right:false,jump:false,block:false,light:false,heavy:false});
+  }
+}
+
+/* ---------- drawing ---------- */
+function drawFighter(f){
+  const c = CHARS[f.char];
+  ctx.save();
+  const cx = f.x + f.w/2, top = f.y - f.h;
+  if(f.flash > 0 && f.flash % 2 === 0){ ctx.globalAlpha = 0.45; }
+  // shadow
+  ctx.fillStyle = 'rgba(0,0,0,0.35)';
+  ctx.beginPath(); ctx.ellipse(cx, GROUND+8, 34, 7, 0, 0, Math.PI*2); ctx.fill();
+  const dir = f.facing;
+  const bob = f.state==='walk' ? Math.sin(f.walkPhase)*3 : 0;
+  const crouch = f.blocking ? 10 : 0;
+  const lean = f.state==='attack' ? dir*10 : (f.state==='hit' ? -dir*8 : 0);
+  ctx.translate(cx + lean, top + crouch - bob*0.4);
+  // legs
+  ctx.fillStyle = '#2c2438';
+  const legSwing = f.state==='walk' ? Math.sin(f.walkPhase)*10 : 0;
+  ctx.fillRect(-14+legSwing, 62, 11, 42);
+  ctx.fillRect(3-legSwing, 62, 11, 42);
+  // torso
+  ctx.fillStyle = c.color;
+  ctx.beginPath();
+  ctx.moveTo(-20, 26); ctx.lineTo(20, 26); ctx.lineTo(16, 66); ctx.lineTo(-16, 66);
+  ctx.closePath(); ctx.fill();
+  ctx.fillStyle = c.dark;
+  ctx.fillRect(-20, 26, 40, 7);
+  // belt / sash
+  ctx.fillStyle = '#ffd166';
+  ctx.fillRect(-19, 56, 38, 6);
+  // head
+  ctx.fillStyle = c.skin;
+  ctx.beginPath(); ctx.arc(0, 8, 16, 0, Math.PI*2); ctx.fill();
+  if(f.char==='kira'){
+    // flame hair + headband
+    ctx.fillStyle = '#ff7a1a';
+    ctx.beginPath(); ctx.moveTo(-16, 4); ctx.quadraticCurveTo(-20,-16, -6,-14);
+    ctx.quadraticCurveTo(-2,-24, 4,-13); ctx.quadraticCurveTo(14,-20, 16,2);
+    ctx.quadraticCurveTo(10,-6, 0,-6); ctx.quadraticCurveTo(-10,-6, -16,4); ctx.fill();
+    ctx.fillStyle = '#ffd166'; ctx.fillRect(-15, -2, 30, 4);
+    ctx.fillStyle = '#ff5a3c'; ctx.fillRect(dir>0?12:-16, -2, 6, 14); // band tail
+  } else {
+    // stone horns + brow
+    ctx.fillStyle = '#e8e0d0';
+    ctx.beginPath(); ctx.moveTo(-14,-2); ctx.quadraticCurveTo(-26,-14,-24,-22);
+    ctx.quadraticCurveTo(-16,-14,-10,-4); ctx.fill();
+    ctx.beginPath(); ctx.moveTo(14,-2); ctx.quadraticCurveTo(26,-14,24,-22);
+    ctx.quadraticCurveTo(16,-14,10,-4); ctx.fill();
+    ctx.fillStyle = '#3d2f22'; ctx.fillRect(-14, -4, 28, 5); // heavy brow
+  }
+  // eyes
+  ctx.fillStyle = '#14101c';
+  ctx.fillRect(dir>0?2:-8, 6, 5, 3);
+  // arms — pose depends on state
+  const armY = 34;
+  ctx.strokeStyle = c.skin; ctx.lineWidth = 9; ctx.lineCap = 'round';
+  if(f.state==='attack' && f.atk){
+    const ext = f.atk.kind==='heavy' ? 46 : 34;
+    const prog = Math.min(1, f.stateT / 5);
+    ctx.beginPath(); ctx.moveTo(dir*10, armY);
+    ctx.lineTo(dir*(10 + ext*prog), armY - (f.atk.kind==='heavy'?14:4)); ctx.stroke();
+    // fist / club
+    if(f.char==='bram'){
+      ctx.fillStyle = '#8a7a5c';
+      ctx.fillRect(dir>0 ? 10+ext*prog-4 : -10-ext*prog-14, armY-(f.atk.kind==='heavy'?14:4)-8, 22, 12);
+    } else {
+      ctx.fillStyle = '#ff9a3c';
+      ctx.beginPath(); ctx.arc(dir*(10+ext*prog), armY-4, 9, 0, Math.PI*2); ctx.fill();
+      if(f.atk.kind==='heavy'){ ctx.fillStyle='rgba(255,150,40,0.5)';
+        ctx.beginPath(); ctx.arc(dir*(10+ext*prog), armY-4, 15, 0, Math.PI*2); ctx.fill(); }
+    }
+    // rear arm tucked
+    ctx.beginPath(); ctx.moveTo(-dir*10, armY); ctx.lineTo(-dir*22, armY+12); ctx.stroke();
+  } else if(f.blocking){
+    ctx.beginPath(); ctx.moveTo(dir*8, armY); ctx.lineTo(dir*24, armY-6); ctx.stroke();
+    ctx.beginPath(); ctx.moveTo(dir*8, armY+10); ctx.lineTo(dir*24, armY+4); ctx.stroke();
+    ctx.strokeStyle = 'rgba(159,216,255,0.7)'; ctx.lineWidth = 3;
+    ctx.beginPath(); ctx.arc(dir*26, armY, 20, -1.2, 1.2); ctx.stroke();
+  } else {
+    const sw = f.state==='walk' ? Math.sin(f.walkPhase)*6 : 2;
+    ctx.beginPath(); ctx.moveTo(dir*10, armY); ctx.lineTo(dir*20, armY+14+sw); ctx.stroke();
+    ctx.beginPath(); ctx.moveTo(-dir*10, armY); ctx.lineTo(-dir*20, armY+14-sw); ctx.stroke();
+  }
+  ctx.restore();
+  // KO stars
+  if(f.state==='ko'){
+    ctx.fillStyle = '#ffd166'; ctx.font = '20px Trebuchet MS';
+    ctx.fillText('★', f.x + 8, f.y - f.h - 14);
+    ctx.fillText('★', f.x + f.w - 22, f.y - f.h - 6);
+  }
+}
+
+function drawBackground(){
+  // sunset sky over a rooftop dojo — original stage "Ember Rooftop"
+  const g = ctx.createLinearGradient(0,0,0,H);
+  g.addColorStop(0,'#2b1a4d'); g.addColorStop(0.45,'#7a2d5e'); g.addColorStop(0.75,'#e8683a'); g.addColorStop(1,'#ffb347');
+  ctx.fillStyle = g; ctx.fillRect(0,0,W,H);
+  // sun
+  ctx.fillStyle = '#ffe9a8';
+  ctx.beginPath(); ctx.arc(480, 330, 74, 0, Math.PI*2); ctx.fill();
+  ctx.fillStyle = 'rgba(255,233,168,0.25)';
+  ctx.beginPath(); ctx.arc(480, 330, 110, 0, Math.PI*2); ctx.fill();
+  // distant rooftops + pagoda silhouettes
+  ctx.fillStyle = '#3a2350';
+  const roofs = [[0,380,150,60],[120,350,190,90],[300,390,140,50],[620,360,180,80],[790,385,170,55]];
+  for(const r of roofs){ ctx.fillRect(r[0], r[1], r[2], r[3]); }
+  ctx.fillStyle = '#2c1a40';
+  ctx.fillRect(430, 250, 100, 190);
+  ctx.beginPath(); ctx.moveTo(410, 255); ctx.lineTo(550, 255); ctx.lineTo(480, 210); ctx.closePath(); ctx.fill();
+  ctx.beginPath(); ctx.moveTo(420, 210); ctx.lineTo(540, 210); ctx.lineTo(480, 175); ctx.closePath(); ctx.fill();
+  // paper lanterns
+  for(const lx of [90, 210, 760, 880]){
+    ctx.fillStyle = '#ff5a3c';
+    ctx.beginPath(); ctx.ellipse(lx, 300 + (lx%3)*8, 16, 22, 0, 0, Math.PI*2); ctx.fill();
+    ctx.fillStyle = '#ffd166'; ctx.fillRect(lx-2, 276+(lx%3)*8, 4, 6);
+  }
+  // arena floor
+  ctx.fillStyle = '#4a2c5e'; ctx.fillRect(0, GROUND, W, H-GROUND);
+  ctx.fillStyle = '#5d3a75'; ctx.fillRect(0, GROUND, W, 8);
+  ctx.fillStyle = '#6d4688';
+  for(let x=0;x<W;x+=64) ctx.fillRect(x, GROUND+34, 32, 4);
+  // center emblem
+  ctx.fillStyle = 'rgba(255,209,102,0.5)';
+  ctx.beginPath(); ctx.arc(480, GROUND+52, 26, 0, Math.PI*2); ctx.fill();
+  ctx.fillStyle = '#4a2c5e';
+  ctx.font = 'bold 22px Trebuchet MS'; ctx.textAlign = 'center';
+  ctx.fillText('炎', 480, GROUND+60);
+  ctx.textAlign = 'left';
+}
+
+function drawHUD(){
+  const barW = 380, barH = 26, y = 22;
+  // P1 bar (drains right-to-left from center)
+  ctx.fillStyle = 'rgba(0,0,0,0.55)'; ctx.fillRect(30, y, barW, barH);
+  ctx.fillStyle = '#ff5a3c'; ctx.fillRect(32, y+2, (barW-4)*(game.p1.hp/100), barH-4);
+  ctx.fillStyle = '#ffd166'; ctx.font = 'bold 15px Trebuchet MS';
+  ctx.fillText(CHARS[game.p1.char].name + '  ·  P1', 32, y+barH+18);
+  // P2 bar
+  ctx.fillStyle = 'rgba(0,0,0,0.55)'; ctx.fillRect(W-30-barW, y, barW, barH);
+  ctx.fillStyle = '#5aa7ff';
+  const pw = (barW-4)*(game.p2.hp/100);
+  ctx.fillRect(W-32-pw, y+2, pw, barH-4);
+  ctx.fillStyle = '#ffd166';
+  ctx.fillText('P2  ·  ' + CHARS[game.p2.char].name, W-32-ctx.measureText('P2  ·  '+CHARS[game.p2.char].name).width, y+barH+18);
+  // timer
+  ctx.fillStyle = 'rgba(0,0,0,0.55)';
+  ctx.beginPath(); ctx.arc(480, y+13, 24, 0, Math.PI*2); ctx.fill();
+  ctx.fillStyle = '#fff'; ctx.font = 'bold 24px Trebuchet MS'; ctx.textAlign = 'center';
+  ctx.fillText(game.timer, 480, y+21);
+  ctx.textAlign = 'left';
+  // round pips
+  for(let i=0;i<2;i++){
+    ctx.fillStyle = game.wins[0] > i ? '#ffd166' : 'rgba(255,255,255,0.25)';
+    ctx.beginPath(); ctx.arc(50+i*22, y+barH+38, 7, 0, Math.PI*2); ctx.fill();
+    ctx.fillStyle = game.wins[1] > i ? '#ffd166' : 'rgba(255,255,255,0.25)';
+    ctx.beginPath(); ctx.arc(W-50-i*22, y+barH+38, 7, 0, Math.PI*2); ctx.fill();
+  }
+  ctx.fillStyle = '#f5ead6'; ctx.font = 'bold 13px Trebuchet MS';
+  ctx.fillText('ROUND ' + game.round + ' / 3   ·   ' + (game.vsAI ? 'VS CPU' : '2 PLAYERS'), 400, y+barH+44);
+}
+
+function drawBanner(){
+  if(game.bannerT > 0 && game.banner){
+    ctx.save();
+    ctx.globalAlpha = Math.min(1, game.bannerT/20);
+    ctx.fillStyle = 'rgba(0,0,0,0.55)'; ctx.fillRect(0, 220, W, 64);
+    ctx.fillStyle = '#ffd166'; ctx.font = 'bold 40px Trebuchet MS'; ctx.textAlign = 'center';
+    ctx.fillText(game.banner, 480, 265);
+    ctx.restore(); ctx.textAlign = 'left';
+  }
+}
+
+function drawMenu(){
+  ctx.fillStyle = 'rgba(10,6,20,0.62)'; ctx.fillRect(0,0,W,H);
+  ctx.textAlign = 'center';
+  ctx.fillStyle = '#ffd166'; ctx.font = 'bold 84px Trebuchet MS';
+  ctx.fillText('EMBER CLASH', 480, 150);
+  ctx.fillStyle = '#ff5a3c'; ctx.font = 'bold 22px Trebuchet MS';
+  ctx.fillText('— A TWO-PLAYER FIGHTING GAME —', 480, 190);
+  ctx.fillStyle = '#f5ead6'; ctx.font = '20px Trebuchet MS';
+  ctx.fillText('KIRA EMBERFIST  vs  BRAM STONEHORN', 480, 250);
+  ctx.fillText('Best of 3 rounds · First to 2 round wins takes the match', 480, 282);
+  ctx.fillStyle = '#ffd166'; ctx.font = 'bold 26px Trebuchet MS';
+  ctx.fillText('Press  1  —  TWO PLAYERS (one keyboard)', 480, 350);
+  ctx.fillText('Press  2  —  SINGLE PLAYER vs CPU', 480, 390);
+  ctx.fillText('Press  Enter  —  QUICK FIGHT', 480, 430);
+  ctx.fillStyle = '#b9a8d6'; ctx.font = '16px Trebuchet MS';
+  ctx.fillText('P1: A/D move · W jump · S block · F quick · G heavy', 480, 480);
+  ctx.fillText('P2: Arrows move/jump/block · , quick · . heavy', 480, 506);
+  ctx.fillText('(The two fighters sparring behind this menu are the live game — it really plays.)', 480, 540);
+  ctx.textAlign = 'left';
+}
+
+function drawSelect(){
+  ctx.fillStyle = 'rgba(10,6,20,0.72)'; ctx.fillRect(0,0,W,H);
+  ctx.textAlign = 'center';
+  ctx.fillStyle = '#ffd166'; ctx.font = 'bold 40px Trebuchet MS';
+  ctx.fillText('CHOOSE YOUR FIGHTER', 480, 90);
+  const cards = [
+    {x:130, key:'kira', label:'P1 — KIRA', keys:'A/D switch · F confirm'},
+    {x:530, key:'bram', label: game.vsAI ? 'CPU — BRAM' : 'P2 — BRAM', keys: game.vsAI ? 'CPU picks at random' : '←/→ switch · , confirm'}
+  ];
+  for(const side of [0,1]){
+    const sel = side===0 ? game.selP1 : game.selP2;
+    const ck = CHAR_KEYS[sel], c = CHARS[ck];
+    const x = 130 + side*400, y = 130;
+    const locked = side===0 ? game.selLock1 : game.selLock2;
+    ctx.fillStyle = locked ? c.color : 'rgba(255,255,255,0.08)';
+    ctx.fillRect(x, y, 300, 300);
+    ctx.strokeStyle = c.color; ctx.lineWidth = 4; ctx.strokeRect(x, y, 300, 300);
+    ctx.fillStyle = '#fff'; ctx.font = 'bold 26px Trebuchet MS';
+    ctx.fillText(c.name, x+150, y+44);
+    ctx.fillStyle = '#ffd166'; ctx.font = '15px Trebuchet MS';
+    ctx.fillText(c.trait, x+150, y+72);
+    ctx.fillStyle = '#f5ead6'; ctx.font = '15px Trebuchet MS';
+    wrapText(c.desc, x+150, y+104, 260, 20);
+    ctx.fillStyle = locked ? '#7dff8a' : '#b9a8d6'; ctx.font = 'bold 20px Trebuchet MS';
+    ctx.fillText(locked ? '✓ LOCKED IN' : (side===0?'P1 — A/D switch · F confirm':'P2 — ←/→ switch · , confirm'), x+150, y+270);
+  }
+  ctx.fillStyle = '#b9a8d6'; ctx.font = '16px Trebuchet MS';
+  ctx.fillText('Kira: fast jabs, short reach.  Bram: slow club, huge damage, long reach.', 480, 480);
+  ctx.fillText('Both fighters can be picked by either side — mirror matches allowed.', 480, 508);
+  ctx.textAlign = 'left';
+}
+function wrapText(text, cx, y, maxW, lh){
+  const words = text.split(' '); let line = '', yy = y;
+  for(const w of words){
+    const t = line ? line + ' ' + w : w;
+    if(ctx.measureText(t).width > maxW){ ctx.fillText(line, cx, yy); line = w; yy += lh; }
+    else line = t;
+  }
+  ctx.fillText(line, cx, yy);
+}
+
+function drawMatchEnd(){
+  ctx.fillStyle = 'rgba(10,6,20,0.6)'; ctx.fillRect(0,0,W,H);
+  ctx.textAlign = 'center';
+  ctx.fillStyle = '#ffd166'; ctx.font = 'bold 46px Trebuchet MS';
+  ctx.fillText(game.banner, 480, 260);
+  ctx.fillStyle = '#f5ead6'; ctx.font = '22px Trebuchet MS';
+  ctx.fillText('Rounds:  P1 ' + game.wins[0] + '  —  ' + game.wins[1] + ' P2', 480, 310);
+  ctx.fillStyle = '#b9a8d6'; ctx.font = '18px Trebuchet MS';
+  ctx.fillText('Press R for a rematch', 480, 350);
+  ctx.textAlign = 'left';
+}
+
+function draw(){
+  ctx.save();
+  if(game.shake > 0) ctx.translate((Math.random()-0.5)*game.shake, (Math.random()-0.5)*game.shake);
+  drawBackground();
+  if(game.p1) drawFighter(game.p1);
+  if(game.p2) drawFighter(game.p2);
+  // attack arc flash
+  for(const f of [game.p1, game.p2]){
+    if(f && f.state==='attack' && f.atk && f.stateT>=3 && f.stateT<=f.atk.dur-2){
+      const ab = attackBox(f);
+      ctx.fillStyle = f.atk.kind==='heavy' ? 'rgba(255,150,40,0.35)' : 'rgba(255,209,102,0.28)';
+      ctx.fillRect(ab.x, ab.y, ab.w, ab.h);
+    }
+  }
+  // particles + floats
+  for(const p of game.particles){ ctx.globalAlpha = Math.max(0, p.life/20);
+    ctx.fillStyle = p.color; ctx.fillRect(p.x, p.y, p.size, p.size); }
+  ctx.globalAlpha = 1;
+  ctx.font = 'bold 16px Trebuchet MS'; ctx.textAlign = 'center';
+  for(const fl of game.floats){ ctx.globalAlpha = Math.max(0, fl.life/40);
+    ctx.fillStyle = fl.color; ctx.fillText(fl.txt, fl.x, fl.y); }
+  ctx.globalAlpha = 1; ctx.textAlign = 'left';
+  ctx.restore();
+  if(game.p1 && game.p2 && game.mode!=='menu') drawHUD();
+  drawBanner();
+  if(game.mode==='menu') drawMenu();
+  else if(game.mode==='select') drawSelect();
+  else if(game.mode==='matchEnd') drawMatchEnd();
+  else if(game.mode==='roundEnd' && game.wins[0] < 2 && game.wins[1] < 2){
+    ctx.textAlign = 'center';
+    ctx.fillStyle = '#f5ead6'; ctx.font = '20px Trebuchet MS';
+    ctx.fillText('Next round starting…  (R = restart match)', 480, 320);
+    ctx.textAlign = 'left';
+  }
+}
+
+function loop(){
+  update();
+  draw();
+  requestAnimationFrame(loop);
+}
+loop();
+</script>
+</body>
+</html>
